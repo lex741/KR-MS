@@ -1,0 +1,16 @@
+{
+ "thr5_off2": {
+  "p_overflow_b": 0.0,
+  "wb_mean": 39.065698323510986,
+  "share_reserve_packets": 0.6524848921492918,
+  "transit_mean": 175.5520690992626,
+  "lb_max": 19.0
+ },
+ "base": {
+  "p_overflow_b": 0.003965969312583603,
+  "wb_mean": 190.33226214978995,
+  "share_reserve_packets": 0.45310737370567217,
+  "transit_mean": 330.0240261929111,
+  "lb_max": 25.0
+ }
+}
