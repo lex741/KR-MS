@@ -56,7 +56,7 @@ def transient():
         ax.plot(t / 1000, lb[i], lw=1.1, label=f"прогін {i + 1}")
     ax.set_xlabel("Час моделювання, с")
     ax.set_ylabel("Середня довжина черги\nу пункті B, пакетів")
-    ax.set_ylim(0, 21)
+    ax.set_ylim(0, 22)
     ax.legend(ncol=5, fontsize=10, loc="lower right")
     save(fig, "transient_lb.png")
 
@@ -76,20 +76,25 @@ def transient():
 
 
 def base_distribution():
-    b = json.load(open(os.path.join(RES, "base.json")))
-    dist = {int(k): v for k, v in b["lb_distribution"].items()}
-    ks = sorted(dist)
-    fig, ax = plt.subplots(figsize=(6.5, 3.4))
-    bars = ax.bar(ks, [dist[k] for k in ks], color=C1, width=0.65)
-    for bar, k in zip(bars, ks):
-        ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
-                f"{dist[k]:.3f}", ha="center", fontsize=10)
-    ax.axvline(19.5, color=C2, ls="--", lw=1.2)
-    ax.text(19.6, 0.6, "$L_{thr}=20$", color=C2)
-    ax.set_xlabel("Кількість пакетів у накопичувачі B, $L_B$")
-    ax.set_ylabel("Частка часу")
-    ax.set_xticks(ks)
-    ax.set_ylim(0, 0.82)
+    d = json.load(open(os.path.join(RES, "distribution_law.json")))
+    vals = d["values"]
+    cnt = d["counts"]
+    n = d["n"]
+    x = np.arange(len(vals))
+    fig, ax = plt.subplots(figsize=(7.0, 3.6))
+    ax.bar(x - 0.27, cnt, width=0.27, color=C1, label="спостережувані частоти")
+    ax.bar(x, d["normal"]["expected"], width=0.27, color="#bbbbbb", label="нормальний закон")
+    if d["symmetric"]:
+        ax.bar(x + 0.27, d["symmetric"]["expected"], width=0.27, color=C3,
+               label="симетричний дискретний закон")
+    for xi, c in zip(x, cnt):
+        ax.text(xi - 0.27, c + n * 0.01, str(c), ha="center", fontsize=9.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels([str(v) for v in vals])
+    ax.set_xlabel("Довжина черги в пункті B, яку застає пакет, $L_B$")
+    ax.set_ylabel("Частота")
+    ax.set_ylim(0, max(cnt) * 1.45)
+    ax.legend(fontsize=10, loc="upper center", ncol=1)
     save(fig, "lb_distribution.png")
 
 
@@ -123,8 +128,8 @@ def sweep():
             label="$P_{ovf}$ (втрати через переповнення)")
     ax.set_xlabel("Граничне значення $L_{thr}$, пакетів")
     ax.set_ylabel("Ймовірність")
-    ax.set_ylim(0, 0.7)
-    ax.legend(fontsize=10, loc="upper right")
+    ax.set_ylim(0, 1.0)
+    ax.legend(fontsize=10, loc="center left")
     save(fig, "sweep_prob.png")
 
     st = read_csv("threshold_sweep_stress.csv")

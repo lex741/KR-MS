@@ -1,4 +1,4 @@
-git init"""Запуск верифікації та всіх експериментів; результати - у results/."""
+"""Запуск верифікації та всіх експериментів; результати - у results/."""
 import os
 import sys
 import time
@@ -23,13 +23,14 @@ def main() -> None:
     print("transient", round(time.time() - t0, 1))
 
     ex.save_json(f"{OUT}/runs_study.json", ex.runs_study())
+    ex.save_json(f"{OUT}/distribution_law.json", ex.distribution_law())
     print("runs", round(time.time() - t0, 1))
 
     base = ex.replicate(ex.base_config(), ex.P_RUNS, seed0=1)
     summary = ex.summarize(base)
     dist = {}
     for r in base:
-        for k, v in r.lb_distribution.items():
+        for k, v in r.lb_time_distribution.items():
             dist[k] = dist.get(k, 0.0) + v / len(base)
     ex.save_json(f"{OUT}/base.json", {"summary": summary, "lb_distribution": dist,
                                       "runs": [{k: getattr(r, k) for k in ex.OUTPUTS} for r in base]})
@@ -52,7 +53,7 @@ def main() -> None:
 
     ex.save_csv(f"{OUT}/proposals.csv", ex.proposals())
     stress = {}
-    for name, kw in (("thr5_off2", {"threshold_b": 5, "threshold_off": 2}), ("base", {})):
+    for name, kw in (("thr5", {"threshold_b": 5}), ("base", {})):
         s = ex.summarize(ex.replicate(ex.base_config(**kw, **ex.STRESS), ex.P_RUNS, seed0=6001))
         stress[name] = {k: s[k]["mean"] for k in ("p_overflow_b", "wb_mean",
                                                   "share_reserve_packets", "transit_mean")}

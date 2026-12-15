@@ -1,7 +1,7 @@
 """Збір статистики з урахуванням нерівних інтервалів між подіями."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass
@@ -12,6 +12,7 @@ class TimeWeighted:
     area_sq: float = 0.0
     duration: float = 0.0
     max_value: float = 0.0
+    min_value: float = float("inf")
 
     def add(self, value: float, dt: float) -> None:
         if dt <= 0:
@@ -21,6 +22,8 @@ class TimeWeighted:
         self.duration += dt
         if value > self.max_value:
             self.max_value = value
+        if value < self.min_value:
+            self.min_value = value
 
     @property
     def mean(self) -> float:
@@ -60,20 +63,3 @@ class Tally:
             return 0.0
         var = (self.total_sq - self.n * self.mean ** 2) / (self.n - 1)
         return max(var, 0.0) ** 0.5
-
-
-@dataclass
-class Histogram:
-    """Розподіл довжини черги за часом: частка часу, коли L = n."""
-
-    time_at: dict[int, float] = field(default_factory=dict)
-
-    def add(self, value: int, dt: float) -> None:
-        if dt > 0:
-            self.time_at[value] = self.time_at.get(value, 0.0) + dt
-
-    def probabilities(self) -> dict[int, float]:
-        total = sum(self.time_at.values())
-        if total <= 0:
-            return {}
-        return {k: v / total for k, v in sorted(self.time_at.items())}

@@ -1,192 +1,239 @@
+"""Універсальні елементи мережі масового обслуговування (табл. 3.1, 3.5 посібника).
 
+Мережа конструюється з генераторів надходження запитів (Create) та систем
+масового обслуговування (Process), з'єднаних маршрутами (Router). Жоден клас
+не містить логіки конкретної системи: особливості задачі задаються під час
+конструювання мережі параметрами елементів.
+"""
 from __future__ import annotations
 
 import math
 import random
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .distributions import Distribution
+from .statistics import Tally, TimeWeighted
 
 INF = math.inf
 
 
 @dataclass
-class Packet:
-    pid: int
-    t_created: float
-    line: int = -1          # 0 - маршрут AB1-BC1, 1 - маршрут AB2-BC2
-    t_queue_a: float = 0.0  # момент постановки в накопичувач A
-    t_queue_b: float = 0.0  # момент постановки в накопичувач B
-    reserve: bool = False   # чи передавався по BC у режимі резервної апаратури
+class Request:
+    """Запит (заявка) мережі масового обслуговування."""
+
+    rid: int
+    t_create: float
+    t_queue: float = 0.0
+    tags: dict = field(default_factory=dict)
 
 
-class Generator:
-    """Надходження пакетів ззовні у пункт A: t = unif(10, 5) мс."""
+class StateDependentDelay:
+    """Часова затримка, закон розподілу якої визначається логічною умовою
+    на стан мережі: якщо condition() істинна - if_true, інакше - if_false."""
 
-    def __init__(self, delay: Distribution, rng: random.Random):
+    def __init__(self, condition: Callable[[], bool], if_true: Distribution,
+                 if_false: Distribution):
+        self.condition = condition
+        self.if_true = if_true
+        self.if_false = if_false
+
+    def sample(self, rng: random.Random) -> tuple[float, bool]:
+        case = bool(self.condition())
+        dist = self.if_true if case else self.if_false
+        return dist.sample(rng), case
+
+
+class QueueGroup:
+    """Обмеження на сумарну довжину кількох черг (спільна ємність)."""
+
+    def __init__(self, name: str, max_total: int):
+        self.name = name
+        self.max_total = max_total
+        self.members: list[Process] = []
+
+    @property
+    def length(self) -> int:
+        return sum(p.queue_length for p in self.members)
+
+    def has_space(self) -> bool:
+        return self.length < self.max_total
+
+
+@dataclass
+class Route:
+    """Дуга мережі: цільова СМО, ймовірність та умова вибору маршруту."""
+
+    target: "Process"
+    probability: float = 1.0
+    condition: Optional[Callable[[Request], bool]] = None
+
+
+class Router:
+    """Розгалуження маршруту: серед дуг, умова яких виконується, обирається
+    одна з урахуванням ймовірностей."""
+
+    def __init__(self, routes: list[Route], rng: random.Random):
+        self.routes = routes
+        self.rng = rng
+
+    def choose(self, req: Request) -> "Process":
+        cands = [r for r in self.routes if r.condition is None or r.condition(req)]
+        if not cands:
+            raise RuntimeError("немає маршруту для запиту")
+        if len(cands) == 1:
+            return cands[0].target
+        total = sum(r.probability for r in cands)
+        x = self.rng.random() * total
+        for r in cands:
+            x -= r.probability
+            if x < 0:
+                return r.target
+        return cands[-1].target
+
+
+class Element:
+    def __init__(self, name: str):
+        self.name = name
+        self.router: Optional[Router] = None
+
+    @property
+    def tnext(self) -> float:
+        raise NotImplementedError
+
+
+class Create(Element):
+    """Надходження запитів ззовні: стан - момент наступного надходження t0."""
+
+    def __init__(self, name: str, delay: Distribution, rng: random.Random, t_first: float = 0.0):
+        super().__init__(name)
         self.delay = delay
         self.rng = rng
-        self.tnext = 0.0      # перший пакет надходить у момент t = 0
-        self.next_id = 0
+        self.t0 = t_first
+        self.created = 0
 
-    def fire(self, t: float) -> Packet:
-        packet = Packet(self.next_id, t)
-        self.next_id += 1
-        self.tnext = t + self.delay.sample(self.rng)
-        return packet
+    @property
+    def tnext(self) -> float:
+        return self.t0
+
+    def out_act(self, t: float, collect: bool) -> Request:
+        req = Request(self.created, t)
+        self.created += 1
+        self.t0 = t + self.delay.sample(self.rng)
+        return req
 
 
 class Channel:
-    """Пристрій обслуговування (лінія зв'язку) з однією заявкою в обробці."""
+    """Канал (пристрій) обслуговування: стан K та момент завершення t."""
 
-    def __init__(self, name: str, index: int, delay: Distribution,
-                 rng: random.Random, reserve_delay: Optional[Distribution] = None):
-        self.name = name
+    def __init__(self, index: int, delay, rng: random.Random, tag=None):
         self.index = index
         self.delay = delay
-        self.reserve_delay = reserve_delay
         self.rng = rng
-        self.state = 0          # K_j,r
-        self.tnext = INF        # t_j,r
-        self.packet: Optional[Packet] = None
-        self.started = 0.0
-        self.busy_time = 0.0    # накопичується лише в період збору статистики
-        self.reserve_busy_time = 0.0  # з них - передача в режимі резерву
-        self.in_reserve = False
-        self.served = 0
+        self.tag = tag
+        self.state = 0
+        self.t_end = INF
+        self.request: Optional[Request] = None
+        self.case = False
+        self.busy_time = 0.0
+        self.busy_true_time = 0.0
+        self.started = 0
+        self.started_true = 0
 
     @property
     def free(self) -> bool:
         return self.state == 0
 
-    def start(self, packet: Packet, t: float, reserve: bool = False) -> float:
-        dist = self.reserve_delay if (reserve and self.reserve_delay) else self.delay
-        service = dist.sample(self.rng)
-        self.in_reserve = bool(reserve and self.reserve_delay)
+    def occupy(self, req: Request, t: float, collect: bool) -> None:
+        if isinstance(self.delay, StateDependentDelay):
+            value, case = self.delay.sample(self.rng)
+        else:
+            value, case = self.delay.sample(self.rng), False
         self.state = 1
-        self.packet = packet
-        self.started = t
-        self.tnext = t + service
-        return service
+        self.request = req
+        self.case = case
+        self.t_end = t + value
+        if self.tag is not None:
+            req.tags["channel"] = self.tag
+        req.tags["case"] = case
+        if collect:
+            self.started += 1
+            self.started_true += case
 
-    def finish(self) -> Packet:
-        packet = self.packet
+    def release(self) -> Request:
+        req = self.request
         self.state = 0
-        self.packet = None
-        self.tnext = INF
-        self.in_reserve = False
-        self.served += 1
-        return packet
+        self.request = None
+        self.t_end = INF
+        return req
 
 
-class NodeA:
+class Process(Element):
+    """Система масового обслуговування: черга (FIFO) з обмеженням max_queue
+    та n каналів обслуговування (затримка може бути своєю для кожного каналу)."""
 
-
-    def __init__(self, capacity: int, channels: list[Channel], rng: random.Random):
-        self.capacity = capacity
-        self.channels = channels
+    def __init__(self, name: str, delays: list, rng: random.Random, max_queue: int = 10 ** 9,
+                 group: Optional[QueueGroup] = None, channel_tags: Optional[list] = None,
+                 random_free_channel: bool = False):
+        super().__init__(name)
+        tags = channel_tags or [None] * len(delays)
+        self.channels = [Channel(i, d, rng, tags[i]) for i, d in enumerate(delays)]
         self.rng = rng
-        self.queue: deque[Packet] = deque()
-        self.lost = 0
-        self.arrived = 0
+        self.max_queue = max_queue
+        self.queue: deque[Request] = deque()
+        self.group = group
+        if group is not None:
+            group.members.append(self)
+        self.random_free_channel = random_free_channel
+        self.n_input = 0
+        self.n_failure = 0
+        self.n_processed = 0
+        self.st_queue = TimeWeighted()
+        self.wait = Tally()
+        self.observed_queue: list[int] = []
 
     @property
-    def length(self) -> int:
+    def queue_length(self) -> int:
         return len(self.queue)
 
-    def arrive(self, packet: Packet, t: float, count: bool) -> str:
-        """Повертає 'direct' (одразу на лінію), 'queued' або 'lost'."""
-        if count:
-            self.arrived += 1
+    @property
+    def tnext(self) -> float:
+        return min(ch.t_end for ch in self.channels)
+
+    def _can_queue(self) -> bool:
+        if len(self.queue) >= self.max_queue:
+            return False
+        return self.group is None or self.group.has_space()
+
+    def in_act(self, req: Request, t: float, collect: bool) -> str:
+        """Подія «надходження запиту в СМО»."""
+        if collect:
+            self.n_input += 1
         free = [ch for ch in self.channels if ch.free]
         if free:
-            ch = free[0] if len(free) == 1 else self.rng.choice(free)
-            packet.line = ch.index
-            ch.start(packet, t)
-            return "direct"
-        if len(self.queue) < self.capacity:
-            packet.t_queue_a = t
-            self.queue.append(packet)
+            ch = self.rng.choice(free) if (self.random_free_channel and len(free) > 1) else free[0]
+            ch.occupy(req, t, collect)
+            if collect:
+                self.wait.add(0.0)
+            return "served"
+        if self._can_queue():
+            req.t_queue = t
+            self.queue.append(req)
             return "queued"
-        if count:
-            self.lost += 1
-        return "lost"
+        if collect:
+            self.n_failure += 1
+        return "failure"
 
-    def end_service(self, ch: Channel, t: float) -> Packet:
-        packet = ch.finish()
+    def out_act(self, ch: Channel, t: float, collect: bool) -> Request:
+        """Подія «завершення обробки в каналі ch»: звільнити канал, взяти
+        наступний запит з черги, повернути оброблений запит для передачі далі."""
+        req = ch.release()
+        if collect:
+            self.n_processed += 1
         if self.queue:
             nxt = self.queue.popleft()
-            nxt.line = ch.index
-            ch.start(nxt, t)
-        return packet
-
-
-class NodeB:
-
-
-    def __init__(self, capacity: int, threshold: int, channels: list[Channel],
-                 on_reserve_change: Callable[[bool, float], None],
-                 threshold_off: Optional[int] = None):
-        self.capacity = capacity
-        self.threshold = threshold
-        # резерв вимикається, коли L_B <= threshold_off (за замовчуванням -
-        # одразу після того, як черга стала меншою за граничне значення)
-        self.threshold_off = threshold - 1 if threshold_off is None else threshold_off
-        self.channels = channels
-        self.queues: list[deque[Packet]] = [deque(), deque()]
-        self.lost = 0
-        self.arrived = 0
-        self.reserve = False
-        self._on_reserve_change = on_reserve_change
-
-    @property
-    def length(self) -> int:
-        return len(self.queues[0]) + len(self.queues[1])
-
-    def _update_reserve(self, t: float) -> None:
-        if not self.reserve and self.length >= self.threshold:
-            new_state = True
-        elif self.reserve and self.length <= self.threshold_off:
-            new_state = False
-        else:
-            return
-        if new_state != self.reserve:
-            self.reserve = new_state
-            self._on_reserve_change(new_state, t)
-
-    def arrive(self, packet: Packet, t: float, count: bool) -> str:
-        """Повертає 'direct', 'queued' або 'lost' (переповнення накопичувача)."""
-        if count:
-            self.arrived += 1
-        k = packet.line
-        ch = self.channels[k]
-        if ch.free and not self.queues[k]:
-            packet.t_queue_b = t
-            packet.reserve = self.reserve
-            ch.start(packet, t, reserve=self.reserve)
-            return "direct"
-        if self.length < self.capacity:
-            packet.t_queue_b = t
-            self.queues[k].append(packet)
-            self._update_reserve(t)
-            return "queued"
-        if count:
-            self.lost += 1
-        return "lost"
-
-    def end_service(self, ch: Channel, t: float) -> tuple[Packet, Optional[Packet]]:
-        """Завершення передачі по BC_k. Повертає (доставлений, взятий з черги)."""
-        packet = ch.finish()
-        q = self.queues[ch.index]
-        taken = None
-        if q:
-            # режим передачі визначається станом резерву на момент початку
-            # передачі (до вилучення пакета з накопичувача)
-            reserve_now = self.reserve
-            taken = q.popleft()
-            taken.reserve = reserve_now
-            ch.start(taken, t, reserve=reserve_now)
-            self._update_reserve(t)
-        return packet, taken
+            ch.occupy(nxt, t, collect)
+            if collect:
+                self.wait.add(t - nxt.t_queue)
+        return req

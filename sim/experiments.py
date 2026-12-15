@@ -12,11 +12,11 @@ import numpy as np
 from scipy import stats
 
 from .distributions import Const, Exp, Unif
-from .model import Config, Results, simulate
+from .network import Config, Results, simulate
 
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
 
-# Умови проведення одного експерименту
+# Умови проведення одного експерименту (визначені в підрозділі 4.2)
 WARMUP = 5_000.0           # тривалість перехідного періоду, мс
 COLLECT = 100_000.0        # тривалість збору статистики, мс
 T_MOD = WARMUP + COLLECT   # час моделювання одного прогону, мс
@@ -24,7 +24,7 @@ P_RUNS = 20                # кількість повторних прогон�
 
 OUTPUTS = [
     "share_reserve_packets", "p_reserve", "reserve_switches", "mean_reserve_period",
-    "u_reserve", "lb_mean", "lb_std", "lb_max", "lb1_mean", "lb2_mean", "wb_mean",
+    "u_reserve", "lb_mean", "lb_std", "lb_min", "lb_max", "lb1_mean", "lb2_mean", "wb_mean",
     "wb_max", "p_overflow_b", "la_mean", "la_max", "wa_mean", "p_loss_a",
     "throughput", "transit_mean", "u_ab1", "u_ab2", "u_bc1", "u_bc2",
 ]
@@ -69,7 +69,7 @@ def save_json(path: str, data) -> None:
 # ---------------------------------------------------------------------------
 # 1. Протокол подій (покрокова перевірка алгоритму)
 # ---------------------------------------------------------------------------
-def event_trace(seed: int = 7, t_mod: float = 1500.0) -> list[dict]:
+def event_trace(seed: int = 7, t_mod: float = 1100.0) -> list[dict]:
     return simulate(Config(t_mod=t_mod, seed=seed, trace=True)).trace
 
 
@@ -133,16 +133,63 @@ def transient(runs: int = 20, t_mod: float = 60_000.0, step: float = 250.0) -> d
     for i in range(runs):
         r = simulate(Config(t_mod=t_mod, warmup=0.0, seed=500 + i, sample_every=step))
         data.append(r.series)
-    arr = np.array(data)   # runs x samples x 7
-    return {"t": arr[0, :, 0].tolist(), "p_state": arr[:, :, 1].tolist(),
-            "lb": arr[:, :, 2].tolist(), "la": arr[:, :, 3].tolist(),
-            "p_res": arr[:, :, 6].tolist()}
+    arr = np.array(data)   # runs x samples x 4
+    return {"t": arr[0, :, 0].tolist(), "lb": arr[:, :, 1].tolist(),
+            "p_res": arr[:, :, 2].tolist(), "la": arr[:, :, 3].tolist()}
 
 
 def window_means(t: np.ndarray, running: np.ndarray) -> np.ndarray:
     """Середні значення на окремих інтервалах між точками фіксації."""
     area = running * t
     return np.diff(area, axis=-1) / np.diff(t)
+
+
+# ---------------------------------------------------------------------------
+# 3а. Ідентифікація закону розподілу довжини черги в пункті B
+# ---------------------------------------------------------------------------
+def distribution_law(runs: int = P_RUNS, thin: int = 50) -> dict:
+    """Масив спостережень: довжина черги L_B, яку застає пакет у момент
+    надходження в пункт B; береться кожне thin-те спостереження, щоб
+    спостереження були практично незалежними."""
+    full, sample = [], []
+    acf = []
+    for i in range(runs):
+        r = simulate(replace(base_config(), seed=1 + i))
+        o = np.array(r.lb_observed)
+        full.append(o)
+        sample.append(o[::thin])
+        if i == 0:
+            acf = [float(np.corrcoef(o[:-k], o[k:])[0, 1]) for k in (1, 2, 5, 10, 20, 50)]
+    x = np.concatenate(sample)
+    xf = np.concatenate(full)
+    vals = np.arange(x.min(), x.max() + 1)
+    cnt = np.array([(x == v).sum() for v in vals])
+    n = len(x)
+    mu, sd = float(x.mean()), float(x.std(ddof=1))
+    # гіпотеза 1: нормальний закон (з округленням до цілого)
+    edges = np.concatenate(([-np.inf], vals[:-1] + 0.5, [np.inf]))
+    p_norm = np.diff(stats.norm.cdf(edges, mu, sd))
+    chi_norm = float(((cnt - n * p_norm) ** 2 / (n * p_norm)).sum())
+    df_norm = len(vals) - 1 - 2
+    # гіпотеза 2: симетричний дискретний закон на {m-1, m, m+1, m+2}:
+    # P(m) = P(m+1) = (1 - q) / 2, P(m-1) = P(m+2) = q / 2
+    q = float((cnt[0] + cnt[-1]) / n)
+    p_sym = np.array([q / 2, (1 - q) / 2, (1 - q) / 2, q / 2]) if len(vals) == 4 else None
+    res_sym = None
+    if p_sym is not None:
+        chi_sym = float(((cnt - n * p_sym) ** 2 / (n * p_sym)).sum())
+        df_sym = len(vals) - 1 - 1
+        res_sym = {"q": q, "p": p_sym.tolist(), "expected": (n * p_sym).tolist(), "chi2": chi_sym,
+                   "df": df_sym, "crit": float(stats.chi2.ppf(0.95, df_sym)),
+                   "p_value": float(1 - stats.chi2.cdf(chi_sym, df_sym))}
+    return {"n": int(n), "n_full": int(len(xf)), "thin": thin, "acf": acf,
+            "values": vals.tolist(), "counts": cnt.tolist(),
+            "full_counts": [int((xf == v).sum()) for v in vals],
+            "mean": mu, "std": sd, "min": int(x.min()), "max": int(x.max()),
+            "full_mean": float(xf.mean()), "full_std": float(xf.std(ddof=1)),
+            "normal": {"p": p_norm.tolist(), "expected": (n * p_norm).tolist(), "chi2": chi_norm,
+                       "df": df_norm, "crit": float(stats.chi2.ppf(0.95, df_norm))},
+            "symmetric": res_sym}
 
 
 # ---------------------------------------------------------------------------
@@ -258,10 +305,10 @@ STRESS = {"t_arrival": Exp(10), "t_ab1": Exp(20), "t_ab2": Exp(20)}
 
 PROPOSALS = [
     ("Базова система (L_thr = 20)", {}),
+    ("L_thr = 15", {"threshold_b": 15}),
+    ("L_thr = 10", {"threshold_b": 10}),
     ("L_thr = 5", {"threshold_b": 5}),
-    ("L_thr = 5, вимкнення при L_B <= 2", {"threshold_b": 5, "threshold_off": 2}),
-    ("L_thr = 5, вимкнення при L_B = 0", {"threshold_b": 5, "threshold_off": 0}),
-    ("L_thr = 20, вимкнення при L_B <= 15", {"threshold_b": 20, "threshold_off": 15}),
+    ("L_thr = 3", {"threshold_b": 3}),
 ]
 
 
